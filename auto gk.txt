@@ -1,0 +1,643 @@
+-- AutoGK v3 + UI nho gon (74x74): Snap ON, Dive ON, Lead +0.02
+-- Phim: K bat/tat (hoac bam truc tiep tren UI), L Snap.
+-- Du lieu game do tu GoalieController ban gui: ReplicatedStorage.Football.Value,
+-- Character.Values.{Goalie,IsInPenalty,HasBall}, BallService.RE.{Dive,GoalieShoot},
+-- cooldown Dive cua game = 3s, StateChanged->Jumping se Fire BallService.Jump (server co the can de bat bong cao).
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+------------------------------------------------------------------
+-- CAU HINH ([CHUA HIEU CHUAN] = ban phai tu chinh khi choi thu)
+------------------------------------------------------------------
+local CFG = {
+	START_ENABLED = true,
+	DEBUG = true,                -- in thong so ra console (F9) khi co bong manh trong tam; tat khi da chinh xong
+	TOGGLE_KEY = Enum.KeyCode.K,
+	SNAP_TOGGLE_KEY = Enum.KeyCode.L,
+
+	-- Di chuyen
+	SPEED = 100,                 -- studs/giay khi di bo
+	FAST_SPEED = 140,            -- [CHUA HIEU CHUAN] toc do di bo khi bong manh
+	FAST_BALL_SPEED = 60,        -- bong >= toc do nay = "bong manh"
+	MAX_DISTANCE = 30,           -- pham vi cho bong cham / di bo
+	MAX_DISTANCE_FAST = 70,      -- pham vi phat hien bong manh
+	MIN_DISTANCE = 0.1,
+	ROOT_Y_OFFSET = 1.5,         -- dich den bong + 1.5 stud (giong ban goc)
+	CHASE_ONLY_WHEN_GK = false,  -- false = giu hanh vi cu (chay ca khi khong phai GK)
+
+	-- Snap (dich chuyen tuc thoi toi diem chan) - de bi server nghi ngo, tat bang phim L
+	SNAP_ENABLED = true,
+	SNAP_ONLY_FAST = true,       -- chi snap khi bong manh; bong cham van di bo
+	SNAP_RANGE = 30,             -- [CHUA HIEU CHUAN] snap toi da bao nhieu studs so voi cho dang dung
+
+	-- Du doan quy dao + bu do tre mang
+	HORIZON = 1.2,
+	SAMPLE_STEP = 1 / 30,
+	GRAVITY_SCALE = 1.0,         -- [CHUA HIEU CHUAN] 1 = bong chiu workspace.Gravity; bong bay thang -> 0
+	PING_LEAD_MULT = 2,          -- [CHUA HIEU CHUAN] lead = GetNetworkPing()*MULT + LEAD_EXTRA
+	LEAD_EXTRA = 0.02,
+	MIN_Y_BELOW_ROOT = 2,        -- khong dich xuong thap hon root - gia tri nay (xap xi mat dat)
+
+	-- Chan bong
+	HIT_RADIUS = 3.5,            -- [CHUA HIEU CHUAN] quy dao di qua trong ban kinh nay quanh ban = dang chan roi, dung yen
+	HOLD_PAD = 0.3,              -- giu vi tri them bay nhieu giay sau khi bong toi
+	HIGH_Y = 6,                  -- diem chan cao hon muc nay thi dung offset cao
+	HIGH_ROOT_Y_OFFSET = 0,      -- [CHUA HIEU CHUAN] offset Y cho bong cao (xa ngang)
+
+	-- Auto GK
+	AUTO_GK_ENABLED = true,
+	REQUIRE_GOALIE_ROLE = true,
+	REQUIRE_IN_PENALTY = true,
+	DIVE_TRIGGER_RADIUS = 10,
+	DIVE_LEAD_TIME = 0.35,
+	DIVE_NEAR_RANGE = 5,
+	DIVE_COOLDOWN = 1.2,         -- client; game tu co cooldown 3s
+	DIVE_PIN_PAUSE = 0.5,        -- sau khi Dive, tam ngung giu vi tri de Dive lao di duoc
+	AUTO_JUMP_BALL_Y = 12,
+	AUTO_GOALIE_SHOOT = false,
+}
+
+------------------------------------------------------------------
+-- Don dep ban chay truoc (Chong lap lai UI & ket noi cu)
+------------------------------------------------------------------
+local env = (getgenv and getgenv()) or _G
+if env.__AutoGKCleanup then
+	pcall(env.__AutoGKCleanup)
+end
+
+local UI_NAME = "AutoGK_SquareUI_v3"
+local function removeOldUI()
+	pcall(function()
+		if gethui then
+			local old = gethui():FindFirstChild(UI_NAME)
+			if old then old:Destroy() end
+		end
+	end)
+	pcall(function()
+		local old = CoreGui:FindFirstChild(UI_NAME)
+		if old then old:Destroy() end
+	end)
+	pcall(function()
+		local pg = player:FindFirstChild("PlayerGui")
+		if pg then
+			local old = pg:FindFirstChild(UI_NAME)
+			if old then old:Destroy() end
+		end
+	end)
+end
+removeOldUI()
+
+local enabled = CFG.START_ENABLED
+local snapEnabled = CFG.SNAP_ENABLED
+local connections = {}
+
+-- Trang thai chan bong
+local holdPos = nil
+local holdUntil = 0
+local divePauseUntil = 0
+local lastDiveTime = 0
+local lastDebug = 0
+
+-- Trang thai theo doi bong
+local trackedBall = nil
+local lastBallPos = nil
+local smoothedVel = Vector3.zero
+
+------------------------------------------------------------------
+-- TAO GIAO DIEN (UI VUONG NHO BO GOC + VIEN XAM TRANG CHAY)
+------------------------------------------------------------------
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = UI_NAME
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local parentOk = pcall(function()
+	if gethui then
+		screenGui.Parent = gethui()
+	else
+		screenGui.Parent = CoreGui
+	end
+end)
+if not parentOk or not screenGui.Parent then
+	screenGui.Parent = player:WaitForChild("PlayerGui")
+end
+
+-- Khung ngoai nho (74x74) chua hieu ung vien xam trang chay
+local outerFrame = Instance.new("Frame")
+outerFrame.Name = "OuterBorder"
+outerFrame.Size = UDim2.new(0, 74, 0, 74)
+outerFrame.Position = UDim2.new(0.5, -37, 0.14, 0)
+outerFrame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+outerFrame.BorderSizePixel = 0
+outerFrame.Active = true
+outerFrame.Parent = screenGui
+
+local outerCorner = Instance.new("UICorner")
+outerCorner.CornerRadius = UDim.new(0, 12)
+outerCorner.Parent = outerFrame
+
+-- Gradient xam trang xoay vong tao vien chay
+local borderGradient = Instance.new("UIGradient")
+borderGradient.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0.0, Color3.fromRGB(255, 255, 255)),
+	ColorSequenceKeypoint.new(0.35, Color3.fromRGB(165, 165, 170)),
+	ColorSequenceKeypoint.new(0.7, Color3.fromRGB(75, 75, 80)),
+	ColorSequenceKeypoint.new(1.0, Color3.fromRGB(255, 255, 255)),
+})
+borderGradient.Parent = outerFrame
+
+-- Khung nen anh ben trong (lo 2px vien chay xung quanh)
+local bgImage = Instance.new("ImageLabel")
+bgImage.Name = "BackgroundImage"
+bgImage.Size = UDim2.new(1, -4, 1, -4)
+bgImage.Position = UDim2.new(0, 2, 0, 2)
+bgImage.BackgroundColor3 = Color3.fromRGB(25, 25, 28)
+bgImage.BorderSizePixel = 0
+bgImage.Image = "rbxassetid://91396402231456"
+bgImage.ScaleType = Enum.ScaleType.Crop
+bgImage.Parent = outerFrame
+
+local innerCorner = Instance.new("UICorner")
+innerCorner.CornerRadius = UDim.new(0, 10)
+innerCorner.Parent = bgImage
+
+-- Lop phu toi nhe giup chu de doc tren nen anh
+local darkOverlay = Instance.new("Frame")
+darkOverlay.Name = "Overlay"
+darkOverlay.Size = UDim2.new(1, 0, 1, 0)
+darkOverlay.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+darkOverlay.BackgroundTransparency = 0.35
+darkOverlay.BorderSizePixel = 0
+darkOverlay.Parent = bgImage
+
+local overlayCorner = Instance.new("UICorner")
+overlayCorner.CornerRadius = UDim.new(0, 10)
+overlayCorner.Parent = darkOverlay
+
+-- Nut bam & Hien thi chu Auto GK : ON / OFF
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "ToggleButton"
+toggleBtn.Size = UDim2.new(1, -4, 1, -4)
+toggleBtn.Position = UDim2.new(0, 2, 0, 2)
+toggleBtn.BackgroundTransparency = 1
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.TextSize = 11
+toggleBtn.TextWrapped = true
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.TextStrokeTransparency = 0.25
+toggleBtn.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+toggleBtn.Parent = bgImage
+
+local function updateUIState()
+	if enabled then
+		toggleBtn.Text = "Auto GK\n: ON"
+		toggleBtn.TextColor3 = Color3.fromRGB(130, 255, 160)
+		darkOverlay.BackgroundTransparency = 0.3
+	else
+		toggleBtn.Text = "Auto GK\n: OFF"
+		toggleBtn.TextColor3 = Color3.fromRGB(255, 120, 120)
+		darkOverlay.BackgroundTransparency = 0.55
+	end
+end
+updateUIState()
+
+local function setEnabled(value)
+	enabled = value
+	if not enabled then
+		holdPos = nil
+		trackedBall = nil
+		lastBallPos = nil
+	end
+	updateUIState()
+end
+
+local function setSnapEnabled(value)
+	snapEnabled = value
+	if not snapEnabled then
+		holdPos = nil
+	end
+end
+
+-- Keo tha (Draggable) + Phan biet click bat/tat
+local dragging = false
+local dragMoved = false
+local dragStart = nil
+local startPos = nil
+
+toggleBtn.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragMoved = false
+		dragStart = input.Position
+		startPos = outerFrame.Position
+	end
+end)
+
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		if delta.Magnitude > 4 then
+			dragMoved = true
+		end
+		outerFrame.Position = UDim2.new(
+			startPos.X.Scale,
+			startPos.X.Offset + delta.X,
+			startPos.Y.Scale,
+			startPos.Y.Offset + delta.Y
+		)
+	end
+end))
+
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if dragging then
+			dragging = false
+			if not dragMoved then
+				setEnabled(not enabled)
+			end
+		end
+	end
+end))
+
+-- Hieu ung xoay vien xam trang
+table.insert(connections, RunService.RenderStepped:Connect(function(dt)
+	borderGradient.Rotation = (borderGradient.Rotation + 140 * dt) % 360
+end))
+
+------------------------------------------------------------------
+-- Knit / remotes
+------------------------------------------------------------------
+local goalieController = nil
+pcall(function()
+	local Knit = require(ReplicatedStorage.Packages.Knit)
+	if Knit and Knit.GetController then
+		goalieController = Knit.GetController("GoalieController")
+	end
+end)
+
+local diveRemote = nil
+pcall(function()
+	diveRemote = ReplicatedStorage.Packages.Knit.Services.BallService.RE.Dive
+end)
+
+local goalieShootRemote = nil
+pcall(function()
+	goalieShootRemote = ReplicatedStorage.Packages.Knit.Services.BallService.RE.GoalieShoot
+end)
+
+------------------------------------------------------------------
+-- Tim bong (co cache)
+------------------------------------------------------------------
+local cachedModel = nil
+local cachedPart = nil
+local lastSearch = 0
+
+local function resolvePart(model)
+	if not model then
+		return nil
+	end
+	if model == cachedModel and cachedPart and cachedPart.Parent then
+		return cachedPart
+	end
+	local part = nil
+	local hitbox = model:FindFirstChild("Hitbox", true)
+	if hitbox and hitbox:IsA("BasePart") then
+		part = hitbox
+	elseif model:IsA("BasePart") then
+		part = model
+	end
+	cachedModel = model
+	cachedPart = part
+	return part
+end
+
+local function getBallTarget()
+	local model = nil
+	local holder = ReplicatedStorage:FindFirstChild("Football")
+	if holder and holder:IsA("ObjectValue") and holder.Value and holder.Value:IsDescendantOf(workspace) then
+		model = holder.Value
+	end
+	if not model then
+		local now = os.clock()
+		if cachedModel and cachedModel:IsDescendantOf(workspace) then
+			model = cachedModel
+		elseif now - lastSearch > 0.5 then
+			lastSearch = now
+			model = workspace:FindFirstChild("Football", true)
+		end
+	end
+	return resolvePart(model)
+end
+
+------------------------------------------------------------------
+-- Toan hoc thuan
+------------------------------------------------------------------
+local function predictPosition(pos, vel, t, gravityY)
+	return pos + vel * t + Vector3.new(0, 0.5 * gravityY * t * t, 0)
+end
+
+-- Diem tren quy dao (t >= tMin) gan rootPos nhat. Tra ve (diem, thoi_gian, khoang_cach).
+local function closestApproach(rootPos, ballPos, ballVel, tMin, gravityY)
+	local bestPoint = ballPos
+	local bestT = tMin
+	local bestDist = math.huge
+	local minY = rootPos.Y - CFG.MIN_Y_BELOW_ROOT
+	local t = tMin
+	while t <= CFG.HORIZON do
+		local p = predictPosition(ballPos, ballVel, t, gravityY)
+		if p.Y < minY then
+			p = Vector3.new(p.X, minY, p.Z)
+		end
+		local d = (p - rootPos).Magnitude
+		if d < bestDist then
+			bestDist = d
+			bestPoint = p
+			bestT = t
+		end
+		t = t + CFG.SAMPLE_STEP
+	end
+	return bestPoint, bestT, bestDist
+end
+
+local function timeToEnterRadius(rootPos, ballPos, ballVel, radius, gravityY)
+	local t = 0
+	while t <= CFG.HORIZON do
+		local p = predictPosition(ballPos, ballVel, t, gravityY)
+		if (p - rootPos).Magnitude <= radius then
+			return t
+		end
+		t = t + CFG.SAMPLE_STEP
+	end
+	return nil
+end
+
+local function computeLeadTime()
+	local ok, ping = pcall(function()
+		return player:GetNetworkPing()
+	end)
+	if not ok or type(ping) ~= "number" then
+		ping = 0.05
+	end
+	local lead = ping * CFG.PING_LEAD_MULT + CFG.LEAD_EXTRA
+	return math.clamp(lead, 0, math.min(0.4, CFG.HORIZON - CFG.SAMPLE_STEP))
+end
+
+local function updateBallVelocity(ball, dt)
+	local pos = ball.Position
+	if trackedBall ~= ball or not lastBallPos or dt <= 0 then
+		trackedBall = ball
+		lastBallPos = pos
+		smoothedVel = ball.AssemblyLinearVelocity
+		return smoothedVel
+	end
+	local assembly = ball.AssemblyLinearVelocity
+	if assembly.Magnitude > 1 then
+		smoothedVel = assembly
+	else
+		local measured = (pos - lastBallPos) / dt
+		if measured.Magnitude > 400 then
+			measured = Vector3.zero
+		end
+		smoothedVel = smoothedVel:Lerp(measured, 0.5)
+	end
+	lastBallPos = pos
+	return smoothedVel
+end
+
+------------------------------------------------------------------
+-- Auto GK helpers
+------------------------------------------------------------------
+local function getCharacterParts()
+	local character = player.Character
+	if not character then
+		return nil, nil, nil
+	end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	return character, root, humanoid
+end
+
+local function isGoalieContextValid(character)
+	if not CFG.AUTO_GK_ENABLED then
+		return false
+	end
+	local values = character:FindFirstChild("Values")
+	if not values then
+		return not CFG.REQUIRE_GOALIE_ROLE and not CFG.REQUIRE_IN_PENALTY
+	end
+	local isGoalie = values:FindFirstChild("Goalie")
+	local inPenalty = values:FindFirstChild("IsInPenalty")
+	local hasBall = values:FindFirstChild("HasBall")
+
+	if hasBall and hasBall:IsA("BoolValue") and hasBall.Value then
+		return false
+	end
+	if CFG.REQUIRE_GOALIE_ROLE and isGoalie and isGoalie:IsA("BoolValue") and not isGoalie.Value then
+		return false
+	end
+	if CFG.REQUIRE_IN_PENALTY and inPenalty and inPenalty:IsA("BoolValue") and not inPenalty.Value then
+		return false
+	end
+	return true
+end
+
+local function playerHasBall(character)
+	local values = character:FindFirstChild("Values")
+	local hasBall = values and values:FindFirstChild("HasBall")
+	return hasBall ~= nil and hasBall:IsA("BoolValue") and hasBall.Value
+end
+
+local function tryDive()
+	local now = os.clock()
+	if now - lastDiveTime < CFG.DIVE_COOLDOWN then
+		return false
+	end
+	lastDiveTime = now
+
+	if goalieController and type(goalieController.Dive) == "function" then
+		pcall(function()
+			goalieController:Dive()
+		end)
+		return true
+	elseif diveRemote then
+		pcall(function()
+			diveRemote:FireServer()
+		end)
+		return true
+	end
+	return false
+end
+
+local function autoShootIfHolding(character, root)
+	if not (CFG.AUTO_GOALIE_SHOOT and goalieShootRemote and playerHasBall(character)) then
+		return false
+	end
+	local spawnPart = workspace:FindFirstChild("BallSpawn")
+	local dir
+	if spawnPart and spawnPart:IsA("BasePart") then
+		dir = (spawnPart.Position - root.Position).Unit + Vector3.new(0, 0.7, 0)
+	else
+		dir = (root.CFrame.LookVector + Vector3.new(0, 0.5, 0)).Unit
+	end
+	pcall(function()
+		goalieShootRemote:FireServer(230, nil, nil, dir)
+	end)
+	return true
+end
+
+local function pinToHold(root, now)
+	if holdPos and now < holdUntil and now >= divePauseUntil then
+		root.CFrame = CFrame.new(holdPos) * root.CFrame.Rotation
+		root.AssemblyLinearVelocity = Vector3.zero
+	end
+end
+
+------------------------------------------------------------------
+-- Vong lap chinh
+------------------------------------------------------------------
+local function step(dt)
+	if not enabled then
+		return
+	end
+
+	local character, root, humanoid = getCharacterParts()
+	if not character or not root then
+		return
+	end
+
+	if autoShootIfHolding(character, root) then
+		return
+	end
+
+	local ball = getBallTarget()
+	if not ball then
+		trackedBall = nil
+		holdPos = nil
+		return
+	end
+
+	local now = os.clock()
+	local ballPos = ball.Position
+	local ballVel = updateBallVelocity(ball, dt)
+	local ballSpeed = ballVel.Magnitude
+	local isFast = ballSpeed >= CFG.FAST_BALL_SPEED
+	local gravityY = -workspace.Gravity * CFG.GRAVITY_SCALE
+	local rootPos = root.Position
+	local ballDist = (ballPos - rootPos).Magnitude
+	local lead = computeLeadTime()
+	local speed = isFast and CFG.FAST_SPEED or CFG.SPEED
+
+	local point, tArrive, dMin = closestApproach(rootPos, ballPos, ballVel, lead, gravityY)
+
+	if CFG.DEBUG and isFast and ballDist <= CFG.MAX_DISTANCE_FAST and now - lastDebug > 0.15 then
+		lastDebug = now
+		print(string.format(
+			"[AutoGK] speed=%.0f dist=%.1f lead=%.3f dMin=%.1f tArrive=%.2f pointY=%.1f rootY=%.1f snap=%s hold=%s",
+			ballSpeed, ballDist, lead, dMin, tArrive, point.Y, rootPos.Y,
+			tostring(snapEnabled), tostring(holdPos ~= nil)
+		))
+	end
+
+	-- 1) Auto Dive / Jump
+	if isGoalieContextValid(character) then
+		local toPlayer = rootPos - ballPos
+		local movingToward = false
+		if ballSpeed > 8 and toPlayer.Magnitude > 0.01 then
+			movingToward = ballVel.Unit:Dot(toPlayer.Unit) > 0.25
+		end
+
+		if humanoid and movingToward and point.Y > CFG.AUTO_JUMP_BALL_Y and ballDist <= CFG.MAX_DISTANCE_FAST then
+			humanoid.Jump = true
+		end
+
+		local tHit = nil
+		if movingToward then
+			tHit = timeToEnterRadius(rootPos, ballPos, ballVel, CFG.DIVE_TRIGGER_RADIUS, gravityY)
+		end
+		local shouldDive = (tHit ~= nil and tHit <= CFG.DIVE_LEAD_TIME) or ballDist <= CFG.DIVE_NEAR_RANGE
+		if shouldDive then
+			local flat = Vector3.new(ballPos.X, rootPos.Y, ballPos.Z)
+			if (flat - rootPos).Magnitude > 0.5 then
+				root.CFrame = CFrame.lookAt(rootPos, flat)
+			end
+			if tryDive() then
+				divePauseUntil = now + CFG.DIVE_PIN_PAUSE
+				holdPos = nil
+			end
+		end
+	end
+
+	-- 2) Chan bong
+	if CFG.CHASE_ONLY_WHEN_GK and not isGoalieContextValid(character) then
+		return
+	end
+	if playerHasBall(character) then
+		holdPos = nil
+		return
+	end
+
+	local range = isFast and CFG.MAX_DISTANCE_FAST or CFG.MAX_DISTANCE
+	if ballDist > range then
+		holdPos = nil
+		return
+	end
+
+	-- Quy dao da di qua ban roi -> dang chan, chi giu vi tri neu dang bi pin
+	if dMin <= CFG.HIT_RADIUS then
+		pinToHold(root, now)
+		return
+	end
+	holdPos = nil
+
+	local offY = (point.Y > CFG.HIGH_Y) and CFG.HIGH_ROOT_Y_OFFSET or CFG.ROOT_Y_OFFSET
+	local target = point + Vector3.new(0, offY, 0)
+	local offset = target - rootPos
+	local dist = offset.Magnitude
+	if dist < CFG.MIN_DISTANCE then
+		return
+	end
+
+	local canSnap = snapEnabled and (isFast or not CFG.SNAP_ONLY_FAST) and dist <= CFG.SNAP_RANGE
+	if canSnap then
+		root.CFrame = CFrame.new(target) * root.CFrame.Rotation
+		root.AssemblyLinearVelocity = Vector3.zero
+		holdPos = target
+		holdUntil = now + tArrive + CFG.HOLD_PAD
+	elseif dist <= CFG.MAX_DISTANCE then
+		local stepLen = math.min(dist, speed * dt)
+		root.CFrame = root.CFrame + offset.Unit * stepLen
+	end
+end
+
+------------------------------------------------------------------
+-- Dieu khien bang phim tat
+------------------------------------------------------------------
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+	if input.KeyCode == CFG.TOGGLE_KEY then
+		setEnabled(not enabled)
+	elseif input.KeyCode == CFG.SNAP_TOGGLE_KEY then
+		setSnapEnabled(not snapEnabled)
+	end
+end))
+
+table.insert(connections, RunService.Heartbeat:Connect(step))
+
+env.__AutoGKCleanup = function()
+	for _, c in ipairs(connections) do
+		c:Disconnect()
+	end
+	table.clear(connections)
+	enabled = false
+	if screenGui then
+		screenGui:Destroy()
+	end
+end
